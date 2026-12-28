@@ -8,6 +8,57 @@ Small toolkit for automating a serial-attached Linux shell.
 pip install -e .
 ```
 
+## Run a foreground command and get its exit status
+
+Use an idle, logged-in POSIX shell with `printf` and `eval`. Close other serial clients first.
+The port must already be at a command prompt. This mode does not log in or interrupt a running program.
+
+```sh
+sdev exec -d /dev/ttyUSB0 -b 115200 -t 10 'uname -m'
+```
+
+The CLI streams the combined terminal output and exits with the remote status.
+On a timeout it prints a diagnostic to stderr and exits 124. Other local or transport
+failures use 125. A remote program can itself return 124 or 125. Use the Python
+result when you need to tell those cases apart.
+
+```python
+from sdev import SerialSession
+
+shell = SerialSession("/dev/ttyUSB0", 115200)
+shell.connect(passive=True)
+try:
+    first = shell.execute("cd /tmp", timeout=5)
+    if first.exit_code == 0:
+        result = shell.execute("pwd", timeout=5)
+        print(result.status, result.exit_code, result.output)
+finally:
+    shell.close()
+```
+
+Each command has its own start and end markers. A prompt, echoed input or a late
+response to a previous command cannot complete it. The same shell keeps working
+directory and environment changes. Send a single printable line. The framed line
+must fit in 1024 bytes and in the console's own line limit. For a longer job, run
+a script already on the target. Do not replace the shell, run interactive programs
+or change terminal settings. Unrelated asynchronous output can still appear in
+the captured bytes. This mode refuses recognized network changes.
+
+- `completed` includes an integer `exit_code`, including nonzero program exits.
+- `timeout`, `disconnected` and `unknown` have no confirmed exit code. Inspect
+  `started`, `detail`, partial `output` and `diagnostic`. The job may still be
+  running. Inspect the console before reconnecting. There is no automatic
+  interrupt or retry.
+- `output` holds up to 8 MiB of raw terminal bytes by default. Exceeding the limit
+  reports `unknown`. For a large transfer, pass a binary file as `sink=` to
+  `execute`. The file receives the bytes instead of `output`.
+
+On POSIX, `connect(passive=True)` preserves queued input. Use `read(size)` for
+short raw reads or `wait_for(b"ready", timeout=5)` to consume through a byte
+sequence. `write` and `interrupt` are explicit actions. The older `-p`, `cli`
+and `stream` interfaces retain prompt-based completion and their own timeout
+behavior.
+
 ## CLI
 
 ```bash

@@ -23,7 +23,33 @@ import sys
 import sdev
 
 
+def exec_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="sdev exec")
+    parser.add_argument("-d", "--device")
+    parser.add_argument("-b", "--baud", type=int)
+    parser.add_argument("-t", "--timeout", type=float, default=sdev.DEFAULT_TIMEOUT)
+    parser.add_argument("command", help="One quoted, non-interactive shell command")
+    args = parser.parse_args(argv)
+    defaults = sdev.load_defaults()
+    session = sdev.SerialSession(args.device or defaults.get("device", sdev.DEFAULT_DEVICE),
+                                 args.baud or defaults.get("baud", sdev.DEFAULT_BAUD))
+    try:
+        session.connect(passive=True)
+        result = session.execute(args.command, args.timeout, sink=sys.stdout.buffer)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"sdev: {exc}", file=sys.stderr)
+        return 125
+    finally:
+        session.close()
+    if result.exit_code is not None:
+        return result.exit_code
+    print(f"sdev: {result.status}: {result.detail}; remote exit unknown", file=sys.stderr)
+    return 124 if result.status == "timeout" else 125
+
+
 def main() -> None:
+    if sys.argv[1:2] == ["exec"]:
+        sys.exit(exec_main(sys.argv[2:]))
     parser = argparse.ArgumentParser(
         prog="sdev",
         description="Run a command on a serial-attached Linux shell.",
@@ -141,6 +167,7 @@ def main() -> None:
     )
 
     sub = parser.add_subparsers(dest="subcommand")
+    sub.add_parser("exec", help="Run one framed command (sdev exec --help).")
     set_parser = sub.add_parser(
         "set-default",
         help="Persist device/baud as the default for future invocations.",
@@ -149,6 +176,8 @@ def main() -> None:
     set_parser.add_argument("baud", type=int, help="Baud rate to save as default.")
 
     args = parser.parse_args()
+    if args.subcommand == "exec":
+        parser.error("put exec before its options: sdev exec -d DEVICE COMMAND")
 
     sysrq_any = (
         args.sysrq_diagnose
