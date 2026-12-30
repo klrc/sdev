@@ -42,7 +42,12 @@ directory and environment changes. Send a single printable line. The framed line
 must fit in 1024 bytes and in the console's own line limit. For a longer job, run
 a script already on the target. Do not replace the shell, run interactive programs
 or change terminal settings. Unrelated asynchronous output can still appear in
-the captured bytes. This mode refuses recognized network changes.
+the captured bytes.
+
+By default, sdev sends network commands like any other shell command. For a
+best-effort check of NFS routes, use `session.cli(command, network_guard=True)`
+or `SDEV_NETWORK_GUARD=1 sdev -p '…'`. This check applies only to the prompt-based
+`cli()` interface.
 
 - `completed` includes an integer `exit_code`, including nonzero program exits.
 - `timeout`, `disconnected` and `unknown` have no confirmed exit code. Inspect

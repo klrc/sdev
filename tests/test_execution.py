@@ -178,9 +178,26 @@ class FramedExecution(unittest.TestCase):
             os.close(master)
             os.close(slave)
 
+    def test_network_commands_use_normal_frames(self):
+        # The peer only captures bytes. No shell runs the command.
+        self.session.connect(passive=True)
+        requests = []
+
+        def answer(wire, prefix):
+            requests.append(wire)
+            os.write(self.master, prefix + b"B\x1f" + prefix + b"E:9\x1f")
+
+        self.answer(answer)
+        command = "ip addr add 192.0.2.8/24 dev example"
+        result = self.session.execute(command, 2)
+        self.assertEqual((result.status, result.exit_code), ("completed", 9))
+        self.assertEqual(len(requests), 1)
+        self.assertIn(command.encode(), requests[0])
+        self.assertNotIn(b"/proc/mounts", requests[0])
+
     def test_reject_before_write(self):
         self.session.connect(passive=True)
-        for cmd in ("", "ifconfig eth0 down", "a\nb", "x\x03", "x"*1200):
+        for cmd in ("", "a\nb", "x\x03", "x"*1200):
             with self.assertRaises(ValueError):
                 self.session.execute(cmd, 1)
         self.assertFalse(select.select([self.master], [], [], .1)[0])
