@@ -1,5 +1,7 @@
 """Tests for sdev — no real hardware required."""
 
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch, mock_open
@@ -131,7 +133,24 @@ class TestSerialSession(unittest.TestCase):
         self.assertEqual(result.command, "echo hello")
         mock_ser.write.assert_called_once_with(b"echo hello\n")
 
-    def test_cli_wraps_risky_network_command(self):
+    @patch.dict("os.environ", {}, clear=True)
+    def test_cli_forwards_network_commands_by_default(self):
+        port = MagicMock(is_open=True)
+        port.read.return_value = b"ok\n# "
+        session = sdev.SerialSession()
+        session._connection = port
+        session.cli("ip link set dev example up")
+        port.write.assert_called_once_with(b"ip link set dev example up\n")
+
+    def test_cli_network_guard_requires_an_explicit_opt_in(self):
+        command = "ip link set dev example up"
+        for value in ("1", "true", "YES", "on", "0", "false", "off", "", "typo"):
+            with self.subTest(value=value), patch.dict("os.environ", SDEV_NETWORK_GUARD=value):
+                sent = sdev._guard_network_command(command, network_guard=None)
+                self.assertEqual(sent != command, value in ("1", "true", "YES", "on"))
+                self.assertEqual(sdev._guard_network_command(command, network_guard=False), command)
+
+    def test_cli_wraps_risky_network_command_when_enabled(self):
         mock_ser = MagicMock()
         mock_ser.is_open = True
         mock_ser.read.side_effect = [
@@ -148,7 +167,7 @@ class TestSerialSession(unittest.TestCase):
         sess = sdev.SerialSession()
         sess._connection = mock_ser
 
-        result = sess.cli("ifconfig eth0 down")
+        result = sess.cli("ifconfig eth0 down", network_guard=True)
         sent = mock_ser.write.call_args.args[0].decode()
         self.assertEqual(result.command, "ifconfig eth0 down")
         self.assertIn("cd / || exit 125", sent)
@@ -157,6 +176,20 @@ class TestSerialSession(unittest.TestCase):
         self.assertIn("ifconfig eth0 down", sent)
         self.assertIn("[sdev network guard] refusing to run", result.output)
         self.assertIn("target interface eth0 carries NFS", result.output)
+
+    def test_explicit_guard_does_not_exit_the_shell_when_route_is_unknown(self):
+        # No real interface is touched. The payload would only print a word.
+        command = "printf 'ip link set dev example up'"
+        wrapper = sdev._guard_network_command(command, True)
+        with tempfile.TemporaryDirectory() as tmp:
+            mounts = Path(tmp) / "mounts"
+            mounts.write_text("server:/export /mnt nfs4 ro 0 0\n")
+            script = "ip() { return 1; }\n" + wrapper.replace("/proc/mounts", '"$1"')
+            script += '\nprintf "alive %s %s" "$?" "$PWD"'
+            result = subprocess.run(["sh", "-c", script, "sh", mounts], cwd=tmp,
+                                    text=True, capture_output=True, check=True)
+            self.assertIn("cannot determine NFS route", result.stdout)
+            self.assertTrue(result.stdout.endswith(f"alive 125 {tmp}"))
 
     def test_cli_network_guard_can_be_disabled_per_call(self):
         mock_ser = MagicMock()

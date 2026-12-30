@@ -21,7 +21,7 @@ CLI::
 
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 import time
 import select
@@ -90,7 +90,7 @@ MAX_BUFFER_SIZE = 65536  # 64KB
 TRIM_BUFFER_SIZE = 32768  # Keep last 32KB after trim
 
 NETWORK_GUARD_MARKER = "[sdev network guard]"
-_NETWORK_GUARD_DISABLE_VALUES = {"0", "false", "False", "no", "NO", "off", "OFF"}
+_NETWORK_GUARD_ENABLE_VALUES = {"1", "true", "yes", "on"}
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +222,7 @@ def _extract_network_ifaces(command: str) -> set[str]:
 def _network_guard_enabled(network_guard: Optional[bool]) -> bool:
     if network_guard is not None:
         return network_guard
-    return os.environ.get("SDEV_NETWORK_GUARD", "1") not in _NETWORK_GUARD_DISABLE_VALUES
+    return os.environ.get("SDEV_NETWORK_GUARD", "").strip().lower() in _NETWORK_GUARD_ENABLE_VALUES
 
 
 def _guard_network_command(command: str, network_guard: Optional[bool]) -> str:
@@ -236,7 +236,8 @@ def _guard_network_command(command: str, network_guard: Optional[bool]) -> str:
     global_risk = _GLOBAL_NETWORK_RE.search(command) is not None or not ifaces
     iface_words = " ".join(ifaces)
 
-    return f"""__sdev_cmd={shlex.quote(command)}
+    # Keep cd, variables and exit local to the check.
+    return f"""(__sdev_cmd={shlex.quote(command)}
 __sdev_ifaces={shlex.quote(iface_words)}
 __sdev_global={1 if global_risk else 0}
 cd / || exit 125
@@ -248,7 +249,10 @@ while read -r __sdev_spec __sdev_mp __sdev_fstype __sdev_rest; do
             __sdev_server="${{__sdev_spec%%:*}}"
             __sdev_route="$(ip route get "$__sdev_server" 2>/dev/null || true)"
             __sdev_dev="$(printf '%s\\n' "$__sdev_route" | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | head -n 1)"
-            [ -n "$__sdev_dev" ] || continue
+            if [ -z "$__sdev_dev" ]; then
+                __sdev_block="cannot determine NFS route"
+                break
+            fi
             __sdev_details="$__sdev_details ${{__sdev_spec}} via ${{__sdev_dev}};"
             if [ "$__sdev_global" = 1 ]; then
                 __sdev_block="network command may disrupt NFS mount(s)"
@@ -259,7 +263,7 @@ while read -r __sdev_spec __sdev_mp __sdev_fstype __sdev_rest; do
             fi
             ;;
     esac
-done < /proc/mounts
+done < /proc/mounts || __sdev_block="cannot read mount table"
 if [ -n "$__sdev_block" ]; then
     printf '%s refusing to run: %s. NFS route(s):%s Command: %s\\n' \\
         {shlex.quote(NETWORK_GUARD_MARKER)} "$__sdev_block" "$__sdev_details" "$__sdev_cmd"
@@ -267,7 +271,7 @@ if [ -n "$__sdev_block" ]; then
     exit 125
 fi
 eval "$__sdev_cmd"
-"""
+)"""
 
 
 # ---------------------------------------------------------------------------
@@ -402,10 +406,6 @@ class SerialSession:
             port = self._ensure_open()
             if self._uncertain:
                 raise RuntimeError("previous command unresolved; inspect before reconnecting")
-            # Keep legacy guard behavior intact on cli/stream. Its multiline
-            # wrapper is unsafe to inject into an interactive single-line frame.
-            if _guard_network_command(command, True) != command:
-                raise ValueError("network change not allowed in framed execution")
             prepared = execution.frame(command, timeout, max_bytes)
             # Reserve room for one final serial read before sending anything.
             if len(self._pending) + execution.READ_SIZE > (8 << 20):
@@ -667,8 +667,8 @@ class SerialSession:
         shell prompt.  Useful for commands that keep running after producing
         their result (e.g. benchmarks that print "Frame rate: ...").
 
-        *network_guard*: when enabled (default), risky network mutations are
-        refused if they could disconnect a currently mounted NFS filesystem.
+        *network_guard*: opt into a best-effort NFS route check for recognized
+        network commands. Defaults to off unless SDEV_NETWORK_GUARD is enabled.
         """
         if not self._lock.acquire(timeout=10):
             raise RuntimeError(
