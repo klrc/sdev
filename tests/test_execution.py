@@ -124,6 +124,60 @@ class FramedExecution(unittest.TestCase):
         self.session.close()
         self.session.connect(passive=True)
 
+    def test_passive_reconnect_preserves_queued_input(self):
+        self.session.connect(passive=True)
+        os.write(self.master, b"boot complete\r\n")
+        self.assertTrue(select.select([self.slave], [], [], 1)[0])
+        self.session.reconnect()
+        self.assertEqual(self.session.wait_for(b"\n", timeout=.3), b"boot complete\r\n")
+        with self.assertRaises(RuntimeError):
+            sdev.SerialSession(self.path).connect(passive=True)
+
+    def test_completion_and_next_message_in_one_read(self):
+        self.session.connect(passive=True)
+        self.answer(lambda w, p: os.write(
+            self.master, p + b"B\x1fok" + p + b"E:7\x1fready\r\nab"))
+        r = self.session.execute("check", 1)
+        self.assertEqual((r.exit_code, r.output), (7, b"ok"))
+        self.assertEqual(self.session.read(2), b"re")
+        self.assertEqual(self.session.wait_for(b"\n", timeout=.3), b"ady\r\n")
+        os.write(self.master, b"cd!")
+        self.assertEqual(self.session.wait_for(b"bc", timeout=.3), b"abc")
+        self.assertEqual(self.session.read(2), b"d!")
+
+    def test_unread_messages_stay_in_order_between_commands(self):
+        self.session.connect(passive=True)
+        for message in (b"first;", b"second;"):
+            self.answer(lambda w, p: os.write(
+                self.master, p + b"B\x1f" + p + b"E:0\x1f" + message))
+            self.assertEqual(self.session.execute("true", 1).output, b"")
+        self.assertEqual(self.session.wait_for(b"second;", timeout=.3), b"first;second;")
+        self.assertEqual(self.session.read(1), b"")
+
+    def test_wait_limit_does_not_consume_the_remaining_message(self):
+        self.session.connect(passive=True)
+        self.answer(lambda w, p: os.write(self.master, p+b"B\x1f"+p+b"E:0\x1f1234next"))
+        self.assertEqual(self.session.execute("true", 1).exit_code, 0)
+        with self.assertRaises(BufferError) as error:
+            self.session.wait_for(b"next", limit=4, timeout=.3)
+        self.assertEqual(error.exception.args[1], b"1234")
+        self.assertEqual(self.session.wait_for(b"next", timeout=.3), b"next")
+
+    def test_new_port_does_not_inherit_read_ahead(self):
+        self.session.connect(passive=True)
+        self.answer(lambda w, p: os.write(self.master, p+b"B\x1f"+p+b"E:0\x1fold"))
+        self.assertEqual(self.session.execute("true", 1).exit_code, 0)
+        master, slave = os.openpty()
+        try:
+            tty.setraw(slave)
+            self.session.connect(os.ttyname(slave), passive=True)
+            os.write(master, b"new")
+            self.assertEqual(self.session.read(3), b"new")
+        finally:
+            self.session.close()
+            os.close(master)
+            os.close(slave)
+
     def test_reject_before_write(self):
         self.session.connect(passive=True)
         for cmd in ("", "ifconfig eth0 down", "a\nb", "x\x03", "x"*1200):

@@ -290,6 +290,8 @@ class SerialSession:
         self._lock = threading.Lock()
         self.last_doctor_report: Optional[str] = None
         self._uncertain = False
+        self._passive = False
+        self._pending = bytearray()
 
     @property
     def prompts(self) -> list[bytes]:
@@ -315,6 +317,8 @@ class SerialSession:
                 pass
             self._connection = None
 
+        self._pending.clear()
+        self._passive = passive
         try:
             self._uncertain = False
             if passive:
@@ -332,12 +336,8 @@ class SerialSession:
         self._connection.reset_output_buffer()
 
     def reconnect(self) -> None:
-        """Close and reopen the serial connection with the same device/baud.
-
-        Recovers from a stale connection after device reboot.
-        """
-        self.close()
-        self.connect()
+        """Reopen with the same device, baud rate and passive mode."""
+        self.connect(passive=self._passive)
 
     def _ensure_open(self) -> serial.Serial:
         if not self.is_open:
@@ -359,7 +359,12 @@ class SerialSession:
         if size < 1:
             raise ValueError("size must be positive")
         with self._lock:
-            return self._ensure_open().read(size)
+            port = self._ensure_open()
+            if self._pending:
+                data = bytes(self._pending[:size])
+                del self._pending[:size]
+                return data
+            return port.read(size)
 
     def wait_for(self, marker: bytes, *, timeout: float = 5, limit: int = 65536) -> bytes:
         """Consume through marker. Raise on timeout or overflow, never interrupt."""
@@ -368,7 +373,15 @@ class SerialSession:
         with self._lock:
             port = self._ensure_open()
             deadline = time.monotonic() + execution.seconds(timeout)
-            data = bytearray()
+            # Drain only through the marker, leaving any later bytes for read().
+            pos = self._pending.find(marker, 0, limit)
+            count = pos + len(marker) if pos >= 0 else min(limit, len(self._pending))
+            data = self._pending[:count]
+            del self._pending[:count]
+            if pos >= 0:
+                return bytes(data)
+            if len(data) >= limit:
+                raise BufferError("marker not seen before limit", bytes(data))
             while time.monotonic() < deadline:
                 left = max(0, deadline - time.monotonic())
                 if not select.select([port], [], [], left)[0]:
@@ -394,8 +407,11 @@ class SerialSession:
             if _guard_network_command(command, True) != command:
                 raise ValueError("network change not allowed in framed execution")
             prepared = execution.frame(command, timeout, max_bytes)
+            # Reserve room for one final serial read before sending anything.
+            if len(self._pending) + execution.READ_SIZE > (8 << 20):
+                raise RuntimeError("unread serial data; call read() before executing again")
             self._uncertain = True
-            result = execution.execute(port, prepared, timeout, sink, max_bytes)
+            result = execution.execute(port, prepared, timeout, sink, max_bytes, self._pending)
             self._uncertain = result.status != "completed"
             return result
         finally:
@@ -421,6 +437,7 @@ class SerialSession:
 
     def close(self) -> None:
         """Close the serial connection if open."""
+        self._pending.clear()
         if self._connection is not None:
             try:
                 self._connection.close()

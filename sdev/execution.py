@@ -12,6 +12,8 @@ from typing import BinaryIO, Literal
 
 import serial
 
+READ_SIZE = 32768
+
 
 @dataclass(frozen=True)
 class ExecutionResult:
@@ -53,7 +55,7 @@ def frame(command: str, timeout: float, max_bytes: int):
 
 
 def execute(port, prepared, timeout: float, sink: BinaryIO | None,
-            max_bytes: int) -> ExecutionResult:
+            max_bytes: int, pending: bytearray) -> ExecutionResult:
     wire, prefix, start, end = prepared
     since = time.monotonic()
     deadline = since + timeout
@@ -99,7 +101,7 @@ def execute(port, prepared, timeout: float, sink: BinaryIO | None,
             left = max(0, deadline - time.monotonic())
             if not select.select([port], [], [], left)[0]:
                 break
-            data = port.read(min(port.in_waiting or 1, 32768))
+            data = port.read(min(port.in_waiting or 1, READ_SIZE))
             if time.monotonic() >= deadline:
                 buf.extend(data)
                 break
@@ -139,6 +141,8 @@ def execute(port, prepared, timeout: float, sink: BinaryIO | None,
                 return result("unknown", detail="invalid exit status")
             if prefix in buf[j+1:]:
                 return result("unknown", detail="duplicate completion frame")
+            # A prompt or an asynchronous message can share the final read.
+            pending.extend(buf[j+1:])
             return result("completed", int(rc))
         return result("timeout", detail="completion not confirmed")
     except serial.SerialTimeoutException as exc:

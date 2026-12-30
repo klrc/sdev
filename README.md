@@ -53,9 +53,12 @@ the captured bytes. This mode refuses recognized network changes.
   reports `unknown`. For a large transfer, pass a binary file as `sink=` to
   `execute`. The file receives the bytes instead of `output`.
 
-On POSIX, `connect(passive=True)` preserves queued input. Use `read(size)` for
-short raw reads or `wait_for(b"ready", timeout=5)` to consume through a byte
-sequence. `write` and `interrupt` are explicit actions. The older `-p`, `cli`
+On POSIX, `connect(passive=True)` preserves input queued by the operating
+system. `reconnect()` keeps this mode. If `execute()` reads past the end
+of a command, `read(size)` and `wait_for(b"ready", timeout=5)` can retrieve
+the extra bytes. Read them before closing or reopening the connection.
+
+`write` and `interrupt` are explicit actions. The older `-p`, `cli`
 and `stream` interfaces retain prompt-based completion and their own timeout
 behavior.
 
