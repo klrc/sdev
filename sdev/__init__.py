@@ -21,9 +21,10 @@ CLI::
 
 from __future__ import annotations
 
-__version__ = "1.0.3"
+__version__ = "1.1.0"
 
 import time
+import select
 import re
 import os
 import sys
@@ -33,7 +34,10 @@ import serial
 import threading
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Optional, Iterator, Callable
+from typing import Optional, Iterator, Callable, BinaryIO
+
+from . import execution
+from .execution import ExecutionResult
 
 
 # ---------------------------------------------------------------------------
@@ -42,6 +46,7 @@ from typing import Optional, Iterator, Callable
 
 __all__ = [
     "SerialResult",
+    "ExecutionResult",
     "ParseResult",
     "SerialSession",
     "connect",
@@ -284,6 +289,9 @@ class SerialSession:
         self._prompts = prompts if prompts is not None else list(PROMPTS)
         self._lock = threading.Lock()
         self.last_doctor_report: Optional[str] = None
+        self._uncertain = False
+        self._passive = False
+        self._pending = bytearray()
 
     @property
     def prompts(self) -> list[bytes]:
@@ -294,7 +302,8 @@ class SerialSession:
     def is_open(self) -> bool:
         return self._connection is not None and self._connection.is_open
 
-    def connect(self, device: Optional[str] = None, baud: Optional[int] = None) -> None:
+    def connect(self, device: Optional[str] = None, baud: Optional[int] = None, *,
+                passive: bool = False) -> None:
         """Open (or reopen) the serial connection."""
         if device is not None:
             self.device = device
@@ -308,8 +317,17 @@ class SerialSession:
                 pass
             self._connection = None
 
+        self._pending.clear()
+        self._passive = passive
         try:
-            self._connection = serial.Serial(self.device, self.baud, timeout=0.1)
+            self._uncertain = False
+            if passive:
+                if os.name != "posix":
+                    raise RuntimeError("passive open requires POSIX")
+                self._connection = execution.PassivePort(
+                    self.device, self.baud, timeout=0.05, exclusive=True, write_timeout=2)
+                return
+            self._connection = serial.Serial(self.device, self.baud, timeout=0.1, exclusive=True)
         except serial.SerialException as exc:
             self._connection = None
             raise RuntimeError(f"Cannot open {self.device}: {exc}") from exc
@@ -318,12 +336,8 @@ class SerialSession:
         self._connection.reset_output_buffer()
 
     def reconnect(self) -> None:
-        """Close and reopen the serial connection with the same device/baud.
-
-        Recovers from a stale connection after device reboot.
-        """
-        self.close()
-        self.connect()
+        """Reopen with the same device, baud rate and passive mode."""
+        self.connect(passive=self._passive)
 
     def _ensure_open(self) -> serial.Serial:
         if not self.is_open:
@@ -340,19 +354,90 @@ class SerialSession:
                 return True
         return False
 
+    def read(self, size: int = 4096) -> bytes:
+        """Receive up to size raw bytes with the port's short read timeout."""
+        if size < 1:
+            raise ValueError("size must be positive")
+        with self._lock:
+            port = self._ensure_open()
+            if self._pending:
+                data = bytes(self._pending[:size])
+                del self._pending[:size]
+                return data
+            return port.read(size)
+
+    def wait_for(self, marker: bytes, *, timeout: float = 5, limit: int = 65536) -> bytes:
+        """Consume through marker. Raise on timeout or overflow, never interrupt."""
+        if not marker or limit < len(marker):
+            raise ValueError("invalid marker or limit")
+        with self._lock:
+            port = self._ensure_open()
+            deadline = time.monotonic() + execution.seconds(timeout)
+            # Drain only through the marker, leaving any later bytes for read().
+            pos = self._pending.find(marker, 0, limit)
+            count = pos + len(marker) if pos >= 0 else min(limit, len(self._pending))
+            data = self._pending[:count]
+            del self._pending[:count]
+            if pos >= 0:
+                return bytes(data)
+            if len(data) >= limit:
+                raise BufferError("marker not seen before limit", bytes(data))
+            while time.monotonic() < deadline:
+                left = max(0, deadline - time.monotonic())
+                if not select.select([port], [], [], left)[0]:
+                    break
+                data.extend(port.read(1))
+                if data.endswith(marker):
+                    return bytes(data)
+                if len(data) >= limit:
+                    raise BufferError("marker not seen before limit", bytes(data))
+            raise TimeoutError("marker not seen", bytes(data))
+
+    def execute(self, command: str, timeout: float = DEFAULT_TIMEOUT, *,
+                sink: BinaryIO | None = None, max_bytes: int = 8 << 20) -> ExecutionResult:
+        """Run a foreground shell line once. Do not infer success from a prompt."""
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("serial session busy")
+        try:
+            port = self._ensure_open()
+            if self._uncertain:
+                raise RuntimeError("previous command unresolved; inspect before reconnecting")
+            # Keep legacy guard behavior intact on cli/stream. Its multiline
+            # wrapper is unsafe to inject into an interactive single-line frame.
+            if _guard_network_command(command, True) != command:
+                raise ValueError("network change not allowed in framed execution")
+            prepared = execution.frame(command, timeout, max_bytes)
+            # Reserve room for one final serial read before sending anything.
+            if len(self._pending) + execution.READ_SIZE > (8 << 20):
+                raise RuntimeError("unread serial data; call read() before executing again")
+            self._uncertain = True
+            result = execution.execute(port, prepared, timeout, sink, max_bytes, self._pending)
+            self._uncertain = result.status != "completed"
+            return result
+        finally:
+            self._lock.release()
+
     def write(self, data: bytes) -> int:
         """Write raw bytes to the serial port.
 
         Useful for sending control sequences, interacting with programs
         that are not shell-based, or sending custom protocol data.
         """
-        ser = self._ensure_open()
-        ser.write(data)
-        ser.flush()
-        return len(data)
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("serial session busy")
+        try:
+            ser = self._ensure_open()
+            written = ser.write(data)
+            if isinstance(written, int) and written != len(data):
+                raise RuntimeError("short serial write")
+            ser.flush()
+            return len(data)
+        finally:
+            self._lock.release()
 
     def close(self) -> None:
         """Close the serial connection if open."""
+        self._pending.clear()
         if self._connection is not None:
             try:
                 self._connection.close()
@@ -590,6 +675,8 @@ class SerialSession:
                 "Serial port is busy — another command is in progress on this session."
             )
         try:
+            if self._uncertain:
+                raise RuntimeError("previous command unresolved; inspect before reconnecting")
             guarded_command = _guard_network_command(command, network_guard)
             return self._cli_impl(
                 guarded_command,
@@ -689,6 +776,8 @@ class SerialSession:
                 "Serial port is busy — another command is in progress on this session."
             )
         try:
+            if self._uncertain:
+                raise RuntimeError("previous command unresolved; inspect before reconnecting")
             for chunk in self._stream_impl(command, timeout, chunk_size, filter_fn, line_mode, end_flag):
                 yield chunk
         finally:
@@ -1134,7 +1223,7 @@ def probe(
     for device_path in devices:
         for baud in baud_rates:
             try:
-                ser = serial.Serial(device_path, baud, timeout=0)
+                ser = serial.Serial(device_path, baud, timeout=0, exclusive=True)
                 ser.reset_input_buffer()
 
                 # Quick ping: send echo and wait for response.

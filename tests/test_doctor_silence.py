@@ -29,6 +29,18 @@ class TestDoctor(unittest.TestCase):
         self.assertIn(b"\x03", writes)
         self.assertIn(b"\r\n", writes)
 
+    def test_blocked_shell_diagnostics_are_opt_in(self):
+        session = sdev.SerialSession()
+        session._connection = MagicMock(is_open=True)
+        with patch("sdev.time.sleep"), patch.object(session, "sysrq") as sysrq:
+            session.doctor(timeout=0)
+            sysrq.assert_not_called()
+            sysrq.side_effect = ["SysRq help", "sh D 0 89 1\nrpc_wait_bit_killable\nnfs_permission"]
+            session.doctor(timeout=0, sysrq_diagnose=True, sysrq_blocked=True)
+            self.assertEqual([c.args[0] for c in sysrq.call_args_list], ["h", "w"])
+            self.assertIn("D-state", session.last_doctor_report)
+            self.assertIn("NFS/RPC", session.last_doctor_report)
+
     def test_doctor_auto_connects(self):
         """doctor() should auto-connect if not already open."""
         with patch("sdev.serial.Serial") as mock_cls:

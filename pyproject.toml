@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "sdev"
-version = "1.0.3"
+version = "1.1.0"
 description = "Small toolkit for automating a serial-attached Linux shell"
 readme = "README.md"
 license = "MIT"
@@ -30,9 +30,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/klrc/sdev-autoresearch"
-Repository = "https://github.com/klrc/sdev-autoresearch"
-"Bug Tracker" = "https://github.com/klrc/sdev-autoresearch/issues"
+Homepage = "https://github.com/klrc/sdev"
+Repository = "https://github.com/klrc/sdev"
+"Bug Tracker" = "https://github.com/klrc/sdev/issues"
 
 [project.scripts]
 sdev = "sdev.__main__:main"

@@ -83,7 +83,7 @@ class TestSerialSession(unittest.TestCase):
         with patch("sdev.serial.Serial") as mock_cls:
             sess = sdev.SerialSession("/dev/ttyS0", 9600)
             sess.connect()
-            mock_cls.assert_called_once_with("/dev/ttyS0", 9600, timeout=0.1)
+            mock_cls.assert_called_once_with("/dev/ttyS0", 9600, timeout=0.1, exclusive=True)
             self.assertTrue(sess.is_open)
 
     def test_close(self):
@@ -247,7 +247,7 @@ class TestRunOneShot(unittest.TestCase):
             mock_ser.read.side_effect = [b"done\n# ", b""]
 
             result = sdev.run("/dev/ttyS0", 9600, "echo done")
-            mock_cls.assert_called_once_with("/dev/ttyS0", 9600, timeout=0.1)
+            mock_cls.assert_called_once_with("/dev/ttyS0", 9600, timeout=0.1, exclusive=True)
             mock_ser.close.assert_called_once()
             self.assertFalse(result.timed_out)
 
@@ -268,7 +268,7 @@ class TestCLIEntrypoint(unittest.TestCase):
                                      "-d", "/dev/ttyS0", "-b", "9600"]), \
                  patch("sys.stdout", captured):
                 main()
-            mock_cls.assert_called_once_with("/dev/ttyS0", 9600, timeout=0.1)
+            mock_cls.assert_called_once_with("/dev/ttyS0", 9600, timeout=0.1, exclusive=True)
             mock_ser.close.assert_called_once()
             self.assertIn("chunk1", captured.getvalue())
             self.assertIn("chunk2", captured.getvalue())
